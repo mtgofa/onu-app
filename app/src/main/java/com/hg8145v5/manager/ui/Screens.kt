@@ -1322,7 +1322,7 @@ private fun MoreScreen(vm: RouterViewModel, setSheet: (Sheet?) -> Unit) {
         SectionHeader(s("Device info", "معلومات الجهاز")) { Badge(s("Live", "مباشر"), tk.accent, tk.accentSoft) }
         PanelCard {
             KV(s("Model", "الموديل"), vm.routerModel.ifEmpty { "HG8145V5" }); Divider2()
-            KV(s("Firmware", "الفيرموير"), "V5R022C10S203"); Divider2()
+            KV(s("Firmware", "الفيرموير"), vm.firmware ?: "—"); Divider2()
             KV(s("Serial number", "الرقم التسلسلي"), vm.serial ?: "—")
         }
         WarnButton(s("Restart router", "إعادة تشغيل الراوتر")) { setSheet(rebootConfirm(vm)) }

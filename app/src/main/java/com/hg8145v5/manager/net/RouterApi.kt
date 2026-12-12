@@ -1,5 +1,6 @@
 package com.hg8145v5.manager.net
 
+import okhttp3.ConnectionPool
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -97,7 +98,11 @@ class RouterApi(
     private var username: String = "admin",
     private var password: String = ""
 ) {
-    private val base = "https://$host"
+    // Some ISP firmware variants only accept login over plain HTTP even though the
+    // HTTPS pages load, so the scheme is negotiated at login time and then kept
+    // for every later request in the session.
+    @Volatile private var scheme: String = lastWorkingScheme ?: "https"
+    private val base: String get() = "$scheme://$host"
     private var sessionCookie: String? = null   // e.g. "Cookie=sid=<hash>:Language:english:id=1"
 
     // Sockets can be pinned to the Wi-Fi network; otherwise Android may route our requests to
@@ -143,8 +148,23 @@ class RouterApi(
     }
 
     // ---- login (3-step challenge) ----
-    /** @return true on success (Set-Cookie received). */
+    /**
+     * Tries the last scheme that worked first, then HTTPS, then HTTP.
+     * @return true on success (Set-Cookie received).
+     */
     fun login(): Boolean {
+        val order = listOfNotNull(lastWorkingScheme, "https", "http").distinct()
+        for (candidate in order) {
+            scheme = candidate
+            if (loginOnce()) {
+                lastWorkingScheme = candidate
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun loginOnce(): Boolean {
         sessionCookie = null
         val token = post("/asp/GetRandCount.asp", body = FormBody.Builder().build(),
             cookie = "Cookie=body:english:id=-1", raw = true)
@@ -162,16 +182,18 @@ class RouterApi(
         val req = Request.Builder()
             .url("$base/login.cgi")
             .header("Cookie", "Cookie=body:english:id=-1")
+            .header("Connection", "keep-alive")
             .post(form)
             .build()
-        client.newCall(req).execute().use { resp ->
-            val setCookie = resp.headers("Set-Cookie").firstOrNull { it.contains("sid=") }
-            if (setCookie != null) {
-                sessionCookie = setCookie.substringBefore(';').trim()
-                return true
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                val setCookie = resp.headers("Set-Cookie").firstOrNull { it.contains("sid=") }
+                if (setCookie != null) {
+                    sessionCookie = setCookie.substringBefore(';').trim()
+                    true
+                } else false
             }
-        }
-        return false
+        }.getOrDefault(false)
     }
 
     // ---- logout (real server-side logout, frees the admin slot) ----
@@ -488,6 +510,15 @@ class RouterApi(
         return null
     }
 
+    /** Firmware (software) version from deviceinfo.asp stDeviceInfo args:
+     *  (domain, SerialNumber, HardwareVersion, SoftwareVersion, ...). */
+    fun firmwareVersion(): String? {
+        val html = runCatching { getPage("html/ssmp/deviceinfo/deviceinfo.asp") }.getOrNull() ?: return null
+        val m = Regex("""new\s+stDeviceInfo\((.*?)\)""").find(html) ?: return null
+        val a = splitJsArgs(m.groupValues[1]).map { unescapeHx(it).trim() }
+        return a.getOrNull(3)?.takeIf { it.isNotBlank() }
+    }
+
     /** WAN totals: Pair(downBytes, upBytes) from waninfo.asp WANStats(...).
      *  Argument order on this firmware (rev_wan.asp): WANStats(domain,
      *  txPackets, txBytes, txErrors, txDiscarded, rxPackets, rxBytes, rxErrors, rxDiscarded)
@@ -503,7 +534,19 @@ class RouterApi(
             // pick the connection with the most traffic (the active internet WAN)
             if (best == null || (down + up) > (best!!.first + best!!.second)) best = down to up
         }
-        return best
+        if (best != null && (best!!.first > 0 || best!!.second > 0)) return best
+        // Other firmware variants expose WanEthStats(domain, BytesReceived,
+        // PacketsReceived, BytesSent, PacketsSent) instead of WANStats.
+        for (m in Regex("""new\s+WanEthStats\((.*?)\)""").findAll(html)) {
+            val a = splitJsArgs(m.groupValues[1]).map { unescapeHx(it).trim() }
+            if (a.size < 5) continue
+            val down = a[1].toLongOrNull() ?: 0L
+            val up = a[3].toLongOrNull() ?: 0L
+            if (best == null || (down + up) > (best!!.first + best!!.second)) best = down to up
+        }
+        // Some firmware reports the stats objects with zero counters for this
+        // account level; treat that as unavailable instead of showing 0 B.
+        return best?.takeIf { it.first > 0 || it.second > 0 }
     }
 
     /** Router Wi-Fi names (SSIDs), read live from the basic/info pages. */
@@ -728,12 +771,27 @@ class RouterApi(
             domains.associateWith { "" })
     }
 
-    /** Reboot — VERIFIED node from reset.asp (Reboot() -> set.cgi ResetBoard, token only). */
-    fun reboot(): Boolean = try {
-        htmlWrite("set.cgi", "InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard",
-            "html/ssmp/reset/reset.asp", emptyMap())
-        true
-    } catch (e: Exception) { true } // connection usually drops as the router goes down
+    /**
+     * Reboot via set.cgi ResetBoard. The token normally comes from reset.asp,
+     * but some firmware variants have no reset page at all (404), so fall
+     * back to borrowing the token from deviceinfo.asp.
+     * @return true if the write was accepted or the connection dropped as
+     * the router went down, false if the router refused it.
+     */
+    fun reboot(): Boolean {
+        val node = "InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard"
+        for (page in listOf("html/ssmp/reset/reset.asp", "html/ssmp/deviceinfo/deviceinfo.asp")) {
+            try {
+                val r = htmlWrite("set.cgi", node, page, emptyMap())
+                if (r is WriteResult.Success) return true
+                if (r is WriteResult.Failed && r.reason == "no token") continue
+                return false
+            } catch (e: Exception) {
+                return true // connection drops as the router reboots
+            }
+        }
+        return false
+    }
 
     /** Lightweight liveness/session check. */
     fun pingAlive(): Boolean = try { getPage("html/get_swm_status.asp"); true } catch (e: Exception) { false }
@@ -795,6 +853,7 @@ class RouterApi(
     // ---- low level POST helper (used by login) ----
     private fun post(path: String, body: okhttp3.RequestBody, cookie: String?, raw: Boolean): String? {
         val b = Request.Builder().url("$base$path").post(body)
+            .header("Connection", "keep-alive")
         if (cookie != null) b.header("Cookie", cookie)
         return try {
             client.newCall(b.build()).execute().use { it.body?.string() }
@@ -837,6 +896,10 @@ class RouterApi(
         }
         return OkHttpClient.Builder()
             .apply { boundSockets?.let { socketFactory(it) } }
+            // One pooled connection: some firmware binds the login token to the
+            // TCP connection that requested it, so the token fetch and the
+            // login post must reuse the same socket.
+            .connectionPool(ConnectionPool(1, 5, TimeUnit.MINUTES))
             .sslSocketFactory(ssl.socketFactory, trustAll)
             .hostnameVerifier(HostnameVerifier { _, _ -> true })
             .connectTimeout(connect, TimeUnit.SECONDS)
@@ -845,6 +908,8 @@ class RouterApi(
     }
 
     companion object {
+        /** Scheme that last logged in successfully, remembered for this process. */
+        @Volatile var lastWorkingScheme: String? = null
         const val MAC_FILTER_PAGE = "html/bbsp/macfilter/macfilter.asp"
         const val WLAN_PAGE = "html/amp/wlanbasic/WlanBasic.asp"
         const val DEV_DETAIL_PAGE = "html/bbsp/userdevinfo/userdetdevinfo.asp"

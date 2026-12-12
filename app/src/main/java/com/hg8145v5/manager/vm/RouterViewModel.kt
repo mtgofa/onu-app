@@ -33,6 +33,8 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -101,6 +103,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
     fun setTheme(m: String) { themeMode = m; store.themeMode = m }
 
     var toast by mutableStateOf<String?>(null)
+    var firmware by mutableStateOf<String?>(null); private set
     var restarting by mutableStateOf(false); private set
     var restartTitle by mutableStateOf(""); private set
     var restartMsg by mutableStateOf(""); private set
@@ -167,9 +170,16 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun <T> withSession(block: suspend () -> T): T = withContext(Dispatchers.IO) {
-        try { block() } catch (e: RouterApi.SessionExpired) { if (api.login()) block() else throw e }
-    }
+    // Serializes every session use: parallel coroutines sharing one session
+    // cookie race each other relogging in, and the loser reads empty data.
+    private val sessionMutex = Mutex()
+
+    private suspend fun <T> withSession(block: suspend () -> T): T =
+        sessionMutex.withLock {
+            withContext(Dispatchers.IO) {
+                try { block() } catch (e: RouterApi.SessionExpired) { if (api.login()) block() else throw e }
+            }
+        }
 
     /** MAC(upper) -> MacFilter instance domain. The real blocked list, read from the router. */
     val blocked = mutableStateMapOf<String, String>()
@@ -225,6 +235,7 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { withSession { api.uptimeSeconds() } }.getOrNull()?.let { if (it >= 0) uptimeSec = it }
             runCatching { withSession { api.wanBytes() } }.getOrNull()?.let { downBytes = it.first; upBytes = it.second }
             runCatching { withSession { api.serialNumber() } }.getOrNull()?.let { if (!it.isNullOrBlank()) serial = it }
+            runCatching { withSession { api.firmwareVersion() } }.getOrNull()?.let { if (!it.isNullOrBlank()) firmware = it }
             runCatching { api.productName() }.getOrNull()?.takeIf { it.isNotBlank() }?.let { routerModel = it }
         }
         loadConfigInfo()
@@ -839,7 +850,14 @@ class RouterViewModel(app: Application) : AndroidViewModel(app) {
             restarting = true; restartStep = 0
             restartTitle = t("Sending restart…", "جاري إرسال الأمر…"); restartMsg = t("Sending to the router…", "جاري الإرسال…")
             conn = Conn.Connecting
-            withContext(Dispatchers.IO) { runCatching { withSession { api.reboot() } } }
+            val sent = withContext(Dispatchers.IO) {
+                runCatching { withSession { api.reboot() } }.getOrDefault(false)
+            }
+            if (!sent) {
+                restarting = false; conn = Conn.Connected
+                toast(t("Router refused the restart", "رفض الراوتر إعادة التشغيل"))
+                return@launch
+            }
             rebootWait(t("Router is back — connected", "عاد الراوتر — متصل"))
         }
     }
